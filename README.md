@@ -34,10 +34,13 @@ AE Mover scans your source AE version and detects third-party items across 5 cat
 > ```
 > # Windows (Command Prompt as Admin)
 > reg add HKCU\Software\Adobe\CSXS.11 /v PlayerDebugMode /t REG_SZ /d 1 /f
+> reg add HKCU\Software\Adobe\CSXS.12 /v PlayerDebugMode /t REG_SZ /d 1 /f
 >
 > # macOS
 > defaults write com.adobe.CSXS.11 PlayerDebugMode 1
+> defaults write com.adobe.CSXS.12 PlayerDebugMode 1
 > ```
+> The number depends on your version of AE: `CSXS.11` is for AE 2022–2024, `CSXS.12` is for AE 2025 and later. Running both lines is fine.
 > Then restart AE.
 
 ### How to use
@@ -45,7 +48,7 @@ AE Mover scans your source AE version and detects third-party items across 5 cat
 1. Select **Source** (old AE version) and **Target** (new AE version)
 2. Review detected items and uncheck anything you don't want to migrate
 3. Click **Migrate**
-4. For Program Files items: source and target folders will open automatically — drag & drop the files you need
+4. For Program Files items: if anything is missing, the source and target folders open automatically — drag & drop the files you need
 5. For Documents items: files are copied automatically with a backup created first
 
 ### Supported languages
@@ -83,10 +86,13 @@ AE Mover は、After Effects のバージョン間でサードパーティのプ
 > ```
 > # Windows（管理者権限のコマンドプロンプト）
 > reg add HKCU\Software\Adobe\CSXS.11 /v PlayerDebugMode /t REG_SZ /d 1 /f
+> reg add HKCU\Software\Adobe\CSXS.12 /v PlayerDebugMode /t REG_SZ /d 1 /f
 >
 > # macOS
 > defaults write com.adobe.CSXS.11 PlayerDebugMode 1
+> defaults write com.adobe.CSXS.12 PlayerDebugMode 1
 > ```
+> 番号は AE のバージョンで変わります。`CSXS.11` は AE 2022〜2024 用、`CSXS.12` は AE 2025 以降用です。両方の行を実行してもかまいません。
 > AE を再起動してください。
 
 ### 使い方
@@ -94,7 +100,7 @@ AE Mover は、After Effects のバージョン間でサードパーティのプ
 1. **移行元**（旧バージョン）と**移行先**（新バージョン）を選択
 2. 検出されたアイテムを確認し、移行しないものはチェックを外す
 3. **移行開始** をクリック
-4. Program Files のアイテム: 移行元・移行先のフォルダが自動で開きます。必要なファイルをドラッグ＆ドロップしてください
+4. Program Files のアイテム: 移行先に無いものがあるときは、移行元・移行先のフォルダが自動で開きます。必要なファイルをドラッグ＆ドロップしてください
 5. ドキュメントのアイテム: バックアップ作成後、自動でコピーされます
 
 ---
@@ -126,17 +132,20 @@ AE Mover는 After Effects 버전 간에 서드파티 플러그인, 스크립트,
 > ```
 > # Windows (관리자 권한 명령 프롬프트)
 > reg add HKCU\Software\Adobe\CSXS.11 /v PlayerDebugMode /t REG_SZ /d 1 /f
+> reg add HKCU\Software\Adobe\CSXS.12 /v PlayerDebugMode /t REG_SZ /d 1 /f
 >
 > # macOS
 > defaults write com.adobe.CSXS.11 PlayerDebugMode 1
+> defaults write com.adobe.CSXS.12 PlayerDebugMode 1
 > ```
+> 번호는 AE 버전에 따라 다릅니다. `CSXS.11`은 AE 2022–2024용, `CSXS.12`는 AE 2025 이상용입니다. 두 줄을 모두 실행해도 됩니다.
 
 ### 사용 방법
 
 1. **소스** (이전 버전)와 **대상** (새 버전) 선택
 2. 감지된 항목을 확인하고 마이그레이션하지 않을 항목의 체크 해제
 3. **마이그레이션** 클릭
-4. Program Files 항목: 소스와 대상 폴더가 자동으로 열립니다. 필요한 파일을 드래그 앤 드롭하세요
+4. Program Files 항목: 대상에 없는 항목이 있으면 소스와 대상 폴더가 자동으로 열립니다. 필요한 파일을 드래그 앤 드롭하세요
 5. Documents 항목: 백업 생성 후 자동으로 복사됩니다
 
 ---
@@ -168,17 +177,20 @@ AE Mover 是一款免费工具，用于在 After Effects 版本之间迁移第�
 > ```
 > # Windows（以管理员身份运行命令提示符）
 > reg add HKCU\Software\Adobe\CSXS.11 /v PlayerDebugMode /t REG_SZ /d 1 /f
+> reg add HKCU\Software\Adobe\CSXS.12 /v PlayerDebugMode /t REG_SZ /d 1 /f
 >
 > # macOS
 > defaults write com.adobe.CSXS.11 PlayerDebugMode 1
+> defaults write com.adobe.CSXS.12 PlayerDebugMode 1
 > ```
+> 编号取决于 AE 版本：`CSXS.11` 用于 AE 2022–2024，`CSXS.12` 用于 AE 2025 及更高版本。两行都运行也没有问题。
 
 ### 使用方法
 
 1. 选择**源**（旧版本）和**目标**（新版本）
 2. 查看检测到的项目，取消勾选不需要迁移的项目
 3. 点击**开始迁移**
-4. Program Files 项目：源文件夹和目标文件夹将自动打开，请拖放所需文件
+4. Program Files 项目：如果目标中缺少项目，源文件夹和目标文件夹将自动打开，请拖放所需文件
 5. Documents 项目：创建备份后自动复制
 
 ---

@@ -17,7 +17,7 @@
     const fs = require('fs');
     const path = require('path');
     const os = require('os');
-    const { exec } = require('child_process');
+    const { execFile } = require('child_process');
 
     const csInterface = new CSInterface();
 
@@ -82,214 +82,223 @@
         'vr comp editor.jsx'
     ]);
 
+    // Files the operating system leaves in folders
+    const IGNORED_FILES = new Set(['desktop.ini', 'thumbs.db', '.ds_store']);
+
+    const isWindows = os.platform() === 'win32';
+    const AE_FOLDER_PATTERN = /^(?:Adobe )?After Effects(?:\s+CC)?\s+(20\d{2})$/i;
+
     // ── Path Helpers ───────────────────────────────────────
 
+    function isDir(p) {
+        try { return !!p && fs.statSync(p).isDirectory(); } catch (e) { return false; }
+    }
+
+    function listDirs(dirPath) {
+        let entries;
+        try { entries = fs.readdirSync(dirPath); } catch (e) { return []; }
+        return entries.filter(function (entry) { return isDir(path.join(dirPath, entry)); });
+    }
+
+    function uniquePaths(paths) {
+        const seen = new Set();
+        return paths.filter(function (p) {
+            const norm = path.normalize(p).replace(/[\\/]+$/, '').toLowerCase();
+            if (seen.has(norm)) return false;
+            seen.add(norm);
+            return true;
+        });
+    }
+
     function getProgramFilesDirs() {
-        if (os.platform() === 'win32') {
-            const candidates = [];
-            if (process.env['ProgramFiles']) candidates.push(process.env['ProgramFiles']);
-            candidates.push('C:\\Program Files');
-            candidates.push('D:\\Program Files');
-            const seen = new Set();
-            return candidates.filter(function (p) {
-                const norm = p.toLowerCase().replace(/\//g, '\\');
-                if (seen.has(norm)) return false;
-                seen.add(norm);
-                return fs.existsSync(p);
-            });
-        } else {
-            return ['/Applications'];
+        if (!isWindows) return ['/Applications'];
+        const candidates = [];
+        if (process.env['ProgramFiles']) candidates.push(process.env['ProgramFiles']);
+        candidates.push('C:\\Program Files');
+        candidates.push('D:\\Program Files');
+        return uniquePaths(candidates).filter(isDir);
+    }
+
+    // The Documents folder the system uses now (it may be redirected, e.g. to OneDrive)
+    function getSystemDocumentsDir() {
+        try {
+            const dir = csInterface.getSystemPath(SystemPath.MY_DOCUMENTS);
+            return isDir(dir) ? path.normalize(dir) : null;
+        } catch (e) {
+            return null;
         }
     }
 
-    function getDocumentsDir() {
-        return path.join(os.homedir(), 'Documents');
+    // Every Documents folder that may hold After Effects data, the current one first.
+    // Turning OneDrive backup on or off moves the folder and can leave older versions behind.
+    function getDocumentsDirs() {
+        const dirs = [];
+        const systemDir = getSystemDocumentsDir();
+        if (systemDir) dirs.push(systemDir);
+
+        ['OneDrive', 'OneDriveConsumer', 'OneDriveCommercial'].forEach(function (name) {
+            const root = process.env[name];
+            if (!root) return;
+            // The name of the folder is localized, so look for the one with After Effects folders
+            listDirs(root).forEach(function (entry) {
+                const dir = path.join(root, entry);
+                const hasAe = listDirs(path.join(dir, 'Adobe')).some(function (n) { return AE_FOLDER_PATTERN.test(n); });
+                if (hasAe) dirs.push(dir);
+            });
+        });
+
+        dirs.push(path.join(os.homedir(), 'Documents'));
+        return uniquePaths(dirs).filter(isDir);
     }
 
-    function getVersionPaths(version) {
+    function getVersionPaths(version, isSource) {
         const sf = version.supportFilesDir;
-        const dd = version.docsDir;
+        const dd = isSource ? version.sourceDocsDir : version.docsDir;
         return {
             pluginsDir: sf ? path.join(sf, 'Plug-ins') : null,
             scriptsDir: sf ? path.join(sf, 'Scripts', 'ScriptUI Panels') : null,
             presetsDir: sf ? path.join(sf, 'Presets') : null,
-            userPresetsDir: dd ? path.join(dd, 'User Presets') : null,
-            templatesDir: dd ? path.join(dd, 'Templates') : null,
+            userPresetsDir: path.join(dd, 'User Presets'),
+            templatesDir: path.join(dd, 'Templates'),
         };
     }
 
+    // Returns false if there is no such folder
     function openFolder(folderPath) {
-        if (!folderPath || !fs.existsSync(folderPath)) return;
-        if (os.platform() === 'win32') {
-            exec('explorer "' + folderPath.replace(/\//g, '\\') + '"');
-        } else {
-            exec('open "' + folderPath + '"');
-        }
+        if (!isDir(folderPath)) return false;
+        // execFile: the path is passed as it is, not as part of a command line.
+        // Explorer returns an error code even when the folder opened, so the result is ignored.
+        const ignore = function () { };
+        if (isWindows) execFile('explorer.exe', [folderPath.replace(/\//g, '\\')], ignore);
+        else execFile('open', [folderPath], ignore);
+        return true;
     }
 
     // ── Version Detection ──────────────────────────────────
 
-    function detectVersions() {
-        const versions = [];
-        const seenYears = new Set();
-        const aePattern = /^(?:Adobe )?After Effects(?:\s+CC)?\s+(20\d{2})$/i;
-
-        // ── Source 1: Program Files installations ──
-        const pfDirs = getProgramFilesDirs();
-        pfDirs.forEach(function (pfDir) {
-            const adobeDir = path.join(pfDir, 'Adobe');
-            if (!fs.existsSync(adobeDir)) return;
-
-            let entries;
-            try { entries = fs.readdirSync(adobeDir); } catch (e) { return; }
-
-            entries.forEach(function (entry) {
-                const match = entry.match(aePattern);
-                if (!match) return;
-
-                const fullPath = path.join(adobeDir, entry);
-                try { if (!fs.statSync(fullPath).isDirectory()) return; } catch (e) { return; }
-
-                const year = match[1];
-                if (seenYears.has(year)) return;
-
-                const supportFiles = path.join(fullPath, 'Support Files');
-                const hasSupportFiles = fs.existsSync(supportFiles);
-
-                seenYears.add(year);
-                const yearNum = parseInt(year, 10);
-                const majorVersion = yearNum <= 2021 ? yearNum - 2003 : yearNum - 2000;
-
-                versions.push({
-                    year: year,
-                    installDir: fullPath,
-                    supportFilesDir: hasSupportFiles ? supportFiles : null,
-                    docsDir: findDocsDir(year),
-                    majorVersion: majorVersion,
-                    label: 'After Effects ' + year + ' (v' + majorVersion + '.x)'
-                });
+    // year → { installDir, supportFilesDir }
+    function findInstalls() {
+        const installs = {};
+        getProgramFilesDirs().forEach(function (base) {
+            const root = isWindows ? path.join(base, 'Adobe') : base;
+            listDirs(root).forEach(function (entry) {
+                const match = entry.match(AE_FOLDER_PATTERN);
+                if (!match || installs[match[1]]) return;
+                const installDir = path.join(root, entry);
+                // Windows keeps Plug-ins, Presets and Scripts in "Support Files",
+                // macOS keeps them next to the application.
+                const supportFilesDir = isWindows ? path.join(installDir, 'Support Files') : installDir;
+                // Uninstalling can leave an empty folder behind: the real one may be on another drive
+                if (!isDir(supportFilesDir)) return;
+                installs[match[1]] = { installDir: installDir, supportFilesDir: supportFilesDir };
             });
         });
-
-        // ── Source 2: Documents/Adobe folders ──
-        const adobeDocs = path.join(getDocumentsDir(), 'Adobe');
-        if (fs.existsSync(adobeDocs)) {
-            try {
-                fs.readdirSync(adobeDocs).forEach(function (entry) {
-                    const match = entry.match(aePattern);
-                    if (!match) return;
-
-                    const year = match[1];
-                    if (seenYears.has(year)) return;
-
-                    const fullPath = path.join(adobeDocs, entry);
-                    try { if (!fs.statSync(fullPath).isDirectory()) return; } catch (e) { return; }
-
-                    seenYears.add(year);
-                    const yearNum = parseInt(year, 10);
-                    const majorVersion = yearNum <= 2021 ? yearNum - 2003 : yearNum - 2000;
-
-                    versions.push({
-                        year: year,
-                        installDir: null,
-                        supportFilesDir: null,
-                        docsDir: fullPath,
-                        majorVersion: majorVersion,
-                        label: 'After Effects ' + year + ' (v' + majorVersion + '.x)'
-                    });
-                });
-            } catch (e) { /* skip */ }
-        }
-
-        // ── Source 3: AppData version folders ──
-        const appDataDir = (function () {
-            if (os.platform() === 'win32') {
-                return path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'),
-                    'Adobe', 'After Effects');
-            }
-            return path.join(os.homedir(), 'Library', 'Preferences', 'Adobe', 'After Effects');
-        })();
-
-        if (fs.existsSync(appDataDir)) {
-            try {
-                const verPattern = /^(\d+)\.\d/;
-                const majorToYear = {
-                    15: '2018', 16: '2019', 17: '2020', 18: '2021',
-                    22: '2022', 23: '2023', 24: '2024', 25: '2025', 26: '2026',
-                    27: '2027', 28: '2028', 29: '2029', 30: '2030'
-                };
-                const appDataMajors = new Set();
-
-                fs.readdirSync(appDataDir).forEach(function (entry) {
-                    const match = entry.match(verPattern);
-                    if (!match) return;
-                    try { if (!fs.statSync(path.join(appDataDir, entry)).isDirectory()) return; } catch (e) { return; }
-                    appDataMajors.add(parseInt(match[1], 10));
-                });
-
-                appDataMajors.forEach(function (major) {
-                    const year = majorToYear[major] || (major + 2000).toString();
-                    if (seenYears.has(year)) return;
-                    seenYears.add(year);
-
-                    let installDir = null, supportFilesDir = null;
-                    pfDirs.forEach(function (pfDir) {
-                        if (installDir) return;
-                        const candidates = [
-                            path.join(pfDir, 'Adobe', 'Adobe After Effects ' + year),
-                            path.join(pfDir, 'Adobe', 'Adobe After Effects CC ' + year)
-                        ];
-                        candidates.forEach(function (c) {
-                            if (!installDir && fs.existsSync(c)) {
-                                installDir = c;
-                                const sf = path.join(c, 'Support Files');
-                                if (fs.existsSync(sf)) supportFilesDir = sf;
-                            }
-                        });
-                    });
-
-                    versions.push({
-                        year: year,
-                        installDir: installDir,
-                        supportFilesDir: supportFilesDir,
-                        docsDir: findDocsDir(year),
-                        majorVersion: major,
-                        label: 'After Effects ' + year + ' (v' + major + '.x)'
-                    });
-                });
-            } catch (e) { /* skip */ }
-        }
-
-        versions.sort(function (a, b) { return a.majorVersion - b.majorVersion; });
-        return versions;
+        return installs;
     }
 
-    function findDocsDir(year) {
-        const adobeDocs = path.join(getDocumentsDir(), 'Adobe');
-        if (!fs.existsSync(adobeDocs)) return null;
+    // year → folder in Documents/Adobe. AE 2022 - 2027 were each seen to use a folder with
+    // their year in the name, so nothing is ever copied into "After Effects" (no year).
+    function findDocsFolders() {
+        const folders = {};
+        getDocumentsDirs().forEach(function (docs) {
+            const adobeDocs = path.join(docs, 'Adobe');
+            listDirs(adobeDocs).forEach(function (entry) {
+                const match = entry.match(AE_FOLDER_PATTERN);
+                if (match && !folders[match[1]]) folders[match[1]] = path.join(adobeDocs, entry);
+            });
+        });
+        return folders;
+    }
 
-        const candidates = ['After Effects CC ' + year, 'After Effects ' + year];
-        for (let i = 0; i < candidates.length; i++) {
-            const p = path.join(adobeDocs, candidates[i]);
-            if (fs.existsSync(p) && fs.statSync(p).isDirectory()) return p;
-        }
+    // "After Effects" (no year), if it holds something to migrate
+    function findSharedDocsFolder() {
+        const found = getDocumentsDirs().map(function (docs) {
+            return path.join(docs, 'Adobe', 'After Effects');
+        }).filter(function (dir) {
+            return isDir(path.join(dir, 'User Presets')) || isDir(path.join(dir, 'Templates'));
+        });
+        return found[0] || null;
+    }
 
-        const shared = path.join(adobeDocs, 'After Effects');
-        if (fs.existsSync(shared) && fs.statSync(shared).isDirectory()) return shared;
-        return null;
+    // Years with a settings folder
+    function findSettingsYears() {
+        const appDataDir = isWindows
+            ? path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'Adobe', 'After Effects')
+            : path.join(os.homedir(), 'Library', 'Preferences', 'Adobe', 'After Effects');
+        const majorToYear = { 15: '2018', 16: '2019', 17: '2020', 18: '2021' };
+        const years = [];
+        listDirs(appDataDir).forEach(function (entry) {
+            const match = entry.match(/^(\d+)\.\d/);
+            if (!match) return;
+            const major = parseInt(match[1], 10);
+            years.push(majorToYear[major] || (major + 2000).toString());
+        });
+        return years;
+    }
+
+    function detectVersions() {
+        const installs = findInstalls();
+        const docsFolders = findDocsFolders();
+        const years = Array.from(new Set(
+            Object.keys(installs).concat(Object.keys(docsFolders), findSettingsYears())
+        )).sort();
+
+        // A version that has never been started has no folder in Documents yet. It goes into the
+        // current Documents folder or, if that is unknown, next to the newest folder there is.
+        const sharedDocsDir = findSharedDocsFolder();
+        const newest = Object.keys(docsFolders).sort().pop();
+        const systemDir = getSystemDocumentsDir();
+        const newDocsRoot = systemDir ? path.join(systemDir, 'Adobe')
+            : newest ? path.dirname(docsFolders[newest])
+            : path.join(os.homedir(), 'Documents', 'Adobe');
+
+        return years.map(function (year) {
+            const yearNum = parseInt(year, 10);
+            const majorVersion = yearNum <= 2021 ? yearNum - 2003 : yearNum - 2000;
+            const install = installs[year] || { installDir: null, supportFilesDir: null };
+            const docsDir = docsFolders[year] ||
+                path.join(newDocsRoot, 'After Effects ' + (yearNum <= 2019 ? 'CC ' : '') + year);
+            return {
+                year: year,
+                installDir: install.installDir,
+                supportFilesDir: install.supportFilesDir,
+                docsDir: docsDir,
+                // Read from here when this version is the source
+                sourceDocsDir: docsFolders[year] || sharedDocsDir || docsDir,
+                hasDocs: !!docsFolders[year],
+                majorVersion: majorVersion,
+                label: 'After Effects ' + year + ' (v' + majorVersion + '.x)'
+            };
+        });
     }
 
     // ── File Scanning ──────────────────────────────────────
 
+    // Calls back once for each real folder, so that a link to a parent folder does not loop
+    function createLinkGuard() {
+        const seen = new Set();
+        return function (dirPath) {
+            const real = fs.realpathSync(dirPath);
+            if (seen.has(real)) return false;
+            seen.add(real);
+            return true;
+        };
+    }
+
     function scanDirectory(dirPath) {
         const result = { files: [], subfolderCount: 0 };
-        if (!dirPath || !fs.existsSync(dirPath)) return result;
+        if (!isDir(dirPath)) return result;
+        const isNew = createLinkGuard();
 
         function walk(currentDir, relativeBase) {
             let entries;
-            try { entries = fs.readdirSync(currentDir); } catch (e) { return; }
+            try {
+                if (!isNew(currentDir)) return;
+                entries = fs.readdirSync(currentDir);
+            } catch (e) { return; }
 
             entries.forEach(function (entry) {
+                if (IGNORED_FILES.has(entry.toLowerCase())) return;
                 const fullPath = path.join(currentDir, entry);
                 const relativePath = relativeBase ? path.join(relativeBase, entry) : entry;
                 try {
@@ -308,86 +317,29 @@
         return result;
     }
 
-    function scanPlugins(pluginsDir) {
+    // Scans the folders and the loose files of dirPath, without the ones that ship with AE
+    function scanThirdParty(dirPath, defaultFolders, defaultFiles) {
         const result = { files: [], subfolderCount: 0, folders: [] };
-        if (!pluginsDir || !fs.existsSync(pluginsDir)) return result;
-
         let entries;
-        try { entries = fs.readdirSync(pluginsDir); } catch (e) { return result; }
+        try { entries = fs.readdirSync(dirPath); } catch (e) { return result; }
 
         entries.forEach(function (entry) {
-            if (DEFAULT_PLUGIN_FOLDERS.has(entry.toLowerCase())) return;
-            const fullPath = path.join(pluginsDir, entry);
-            try { if (!fs.statSync(fullPath).isDirectory()) return; } catch (e) { return; }
-
-            result.folders.push(entry);
-            result.subfolderCount++;
-            const scan = scanDirectory(fullPath);
-            scan.files.forEach(function (f) {
-                result.files.push({
-                    relativePath: path.join(entry, f.relativePath),
-                    fullPath: f.fullPath,
-                    size: f.size
-                });
-            });
-        });
-
-        return result;
-    }
-
-    function scanScripts(scriptsDir) {
-        const result = { files: [], subfolderCount: 0 };
-        if (!scriptsDir || !fs.existsSync(scriptsDir)) return result;
-
-        let entries;
-        try { entries = fs.readdirSync(scriptsDir); } catch (e) { return result; }
-
-        entries.forEach(function (entry) {
-            if (DEFAULT_SCRIPTS.has(entry.toLowerCase())) return;
-            const fullPath = path.join(scriptsDir, entry);
+            const name = entry.toLowerCase();
+            if (IGNORED_FILES.has(name)) return;
+            const fullPath = path.join(dirPath, entry);
             try {
                 const stat = fs.statSync(fullPath);
                 if (stat.isDirectory()) {
-                    result.subfolderCount++;
-                    const scan = scanDirectory(fullPath);
-                    scan.files.forEach(function (f) {
-                        result.files.push({
-                            relativePath: path.join(entry, f.relativePath),
-                            fullPath: f.fullPath, size: f.size
-                        });
-                    });
-                } else if (stat.isFile()) {
-                    result.files.push({ relativePath: entry, fullPath, size: stat.size });
-                }
-            } catch (e) { /* skip */ }
-        });
-
-        return result;
-    }
-
-    function scanPresets(presetsDir) {
-        const result = { files: [], subfolderCount: 0, folders: [] };
-        if (!presetsDir || !fs.existsSync(presetsDir)) return result;
-
-        let entries;
-        try { entries = fs.readdirSync(presetsDir); } catch (e) { return result; }
-
-        entries.forEach(function (entry) {
-            const fullPath = path.join(presetsDir, entry);
-            try {
-                const stat = fs.statSync(fullPath);
-                if (stat.isDirectory()) {
-                    if (DEFAULT_PRESET_FOLDERS.has(entry.toLowerCase())) return;
+                    if (defaultFolders.has(name)) return;
                     result.folders.push(entry);
                     result.subfolderCount++;
-                    const scan = scanDirectory(fullPath);
-                    scan.files.forEach(function (f) {
+                    scanDirectory(fullPath).files.forEach(function (f) {
                         result.files.push({
                             relativePath: path.join(entry, f.relativePath),
                             fullPath: f.fullPath, size: f.size
                         });
                     });
-                } else if (stat.isFile()) {
+                } else if (stat.isFile() && !defaultFiles.has(name)) {
                     result.files.push({ relativePath: entry, fullPath, size: stat.size });
                 }
             } catch (e) { /* skip */ }
@@ -397,31 +349,38 @@
     }
 
     function computeMissing(sourceItems, targetDir) {
-        if (!targetDir || !fs.existsSync(targetDir)) {
-            return { missing: sourceItems.files.slice(), existing: [] };
-        }
-
         const missing = [];
         const existing = [];
 
         sourceItems.files.forEach(function (file) {
-            const targetPath = path.join(targetDir, file.relativePath);
-            if (fs.existsSync(targetPath)) {
-                existing.push(file);
-            } else {
-                missing.push(file);
-            }
+            const exists = !!targetDir && fs.existsSync(path.join(targetDir, file.relativePath));
+            (exists ? existing : missing).push(file);
         });
 
         return { missing, existing };
     }
 
+    // The folders and the loose files, directly in the category folder, that the files belong to
+    function topLevelItems(files) {
+        const folders = new Set();
+        const loose = [];
+        files.forEach(function (file) {
+            const parts = file.relativePath.split(/[\\/]/);
+            if (parts.length > 1) folders.add(parts[0]);
+            else loose.push(parts[0]);
+        });
+        return { folders: Array.from(folders), loose: loose };
+    }
+
     function scanSource(version) {
-        const paths = getVersionPaths(version);
+        const paths = getVersionPaths(version, true);
+        const none = new Set();
+        const scripts = scanThirdParty(paths.scriptsDir, none, DEFAULT_SCRIPTS);
+        delete scripts.folders;    // the row shows the number of subfolders, not their names
         return {
-            plugins: scanPlugins(paths.pluginsDir),
-            scripts: scanScripts(paths.scriptsDir),
-            presets: scanPresets(paths.presetsDir),
+            plugins: scanThirdParty(paths.pluginsDir, DEFAULT_PLUGIN_FOLDERS, none),
+            scripts: scripts,
+            presets: scanThirdParty(paths.presetsDir, DEFAULT_PRESET_FOLDERS, none),
             userPresets: scanDirectory(paths.userPresetsDir),
             templates: scanDirectory(paths.templatesDir),
             get totalFiles() {
@@ -435,16 +394,15 @@
     // ── Backup & Copy (Documents items only) ───────────────
 
     function createBackup(dirPath) {
-        if (!dirPath || !fs.existsSync(dirPath)) {
-            return { success: true, backupPath: null, skipped: true };
-        }
         const now = new Date();
         const ts = now.getFullYear().toString() +
             pad2(now.getMonth() + 1) + pad2(now.getDate()) + '_' +
             pad2(now.getHours()) + pad2(now.getMinutes()) + pad2(now.getSeconds());
-        const backupPath = dirPath + '_backup_' + ts;
+        const base = dirPath + '_backup_' + ts;
+        let backupPath = base;
+        for (let n = 2; fs.existsSync(backupPath); n++) backupPath = base + '_' + n;
         try {
-            copyDirectoryRecursive(dirPath, backupPath);
+            copyDirectoryRecursive(dirPath, backupPath, createLinkGuard());
             return { success: true, backupPath };
         } catch (e) {
             return { success: false, error: e.message };
@@ -453,11 +411,12 @@
 
     function pad2(n) { return n < 10 ? '0' + n : '' + n; }
 
-    function copyDirectoryRecursive(src, dest) {
+    function copyDirectoryRecursive(src, dest, isNew) {
+        if (!isNew(src)) return;
         if (!fs.existsSync(dest)) fs.mkdirSync(dest, { recursive: true });
         fs.readdirSync(src).forEach(function (entry) {
             const s = path.join(src, entry), d = path.join(dest, entry);
-            if (fs.statSync(s).isDirectory()) copyDirectoryRecursive(s, d);
+            if (fs.statSync(s).isDirectory()) copyDirectoryRecursive(s, d, isNew);
             else fs.copyFileSync(s, d);
         });
     }
@@ -467,12 +426,17 @@
         files.forEach(function (file) {
             const destPath = path.join(targetBaseDir, file.relativePath);
             const destDir = path.dirname(destPath);
+            // Copied under another name first: a copy that stops halfway must not look like
+            // a finished file the next time.
+            const tempPath = destPath + '.aemover-part';
             try {
                 if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
                 if (fs.existsSync(destPath)) { result.skipped.push(file.relativePath); return; }
-                fs.copyFileSync(file.fullPath, destPath);
+                fs.copyFileSync(file.fullPath, tempPath);
+                fs.renameSync(tempPath, destPath);
                 result.copied++;
             } catch (e) {
+                try { fs.unlinkSync(tempPath); } catch (e2) { /* was not created */ }
                 result.errors.push(file.relativePath + ' \u2014 ' + e.message);
             }
         });
@@ -481,235 +445,198 @@
 
     // ── Migration ──────────────────────────────────────────
 
+    const PROGRAM_CATEGORIES = [
+        { id: 'plugins', dir: 'pluginsDir', header: 'log.pluginsHeader', allExist: 'log.allPluginsExist' },
+        { id: 'scripts', dir: 'scriptsDir', header: 'log.scriptsHeader', allExist: 'log.allScriptsExist' },
+        { id: 'presets', dir: 'presetsDir', header: 'log.presetsHeader', allExist: 'log.allPresetsExist' }
+    ];
+    const DOCS_CATEGORIES = [
+        { id: 'userPresets', dir: 'userPresetsDir' },
+        { id: 'templates', dir: 'templatesDir' }
+    ];
+
     async function executeMigration() {
         if (isMigrating || !sourceVersion || !targetVersion || !scanResult) return;
+        isMigrating = true;
+        updateMigrateButton();
+        try {
+            // The run keeps to these three, whatever is selected in the panel by the time it goes on
+            await runMigration(sourceVersion, targetVersion, scanResult);
+        } catch (e) {
+            log('', 'info');
+            log(t('log.failed', e.message), 'error');
+        } finally {
+            isMigrating = false;
+            updateMigrateButton();
+        }
+    }
 
-        const doPlugins = getChk('plugins');
-        const doScripts = getChk('scripts');
-        const doPresets = getChk('presets');
-        const doUserPresets = getChk('userPresets');
-        const doTemplates = getChk('templates');
+    async function runMigration(source, target, scan) {
+        const isChecked = function (cat) {
+            const el = document.getElementById('chk-' + cat.id);
+            return el && el.checked && scan[cat.id].files.length > 0;
+        };
+        const programCats = PROGRAM_CATEGORIES.filter(isChecked);
+        const docsCats = DOCS_CATEGORIES.filter(isChecked);
 
-        if (!doPlugins && !doScripts && !doPresets && !doUserPresets && !doTemplates) {
+        if (programCats.length === 0 && docsCats.length === 0) {
             log(t('migrate.noCategories'), 'warning');
             return;
         }
 
-        const sourcePaths = getVersionPaths(sourceVersion);
-        const targetPaths = getVersionPaths(targetVersion);
-
-        // Count what will be done
-        const programFilesCategories = [];
-        const docsCopyCategories = [];
-        if (doPlugins && scanResult.plugins.files.length > 0) programFilesCategories.push(t('cat.plugins'));
-        if (doScripts && scanResult.scripts.files.length > 0) programFilesCategories.push(t('cat.scripts'));
-        if (doPresets && scanResult.presets.files.length > 0) programFilesCategories.push(t('cat.presets'));
-        if (doUserPresets && scanResult.userPresets.files.length > 0) docsCopyCategories.push(t('cat.userPresets'));
-        if (doTemplates && scanResult.templates.files.length > 0) docsCopyCategories.push(t('cat.templates'));
-
-        if (programFilesCategories.length === 0 && docsCopyCategories.length === 0) {
-            log(t('migrate.nothingToMigrate'), 'info');
-            return;
-        }
-
         // Build confirmation message
-        let msg = sourceVersion.label + ' \u2192 ' + targetVersion.label + '\n\n';
-        if (programFilesCategories.length > 0) {
-            msg += t('confirm.reportLabel', programFilesCategories.join(', ')) +
-                '\n' + t('confirm.reportDesc') + '\n\n';
+        const names = function (cats) { return cats.map(function (c) { return t('cat.' + c.id); }).join(', '); };
+        let msg = source.label + ' \u2192 ' + target.label + '\n\n';
+        if (programCats.length > 0) {
+            msg += t('confirm.reportLabel', names(programCats)) + '\n' + t('confirm.reportDesc') + '\n\n';
         }
-        if (docsCopyCategories.length > 0) {
-            msg += t('confirm.autoCopyLabel', docsCopyCategories.join(', ')) +
-                '\n' + t('confirm.autoCopyDesc') + '\n';
+        if (docsCats.length > 0) {
+            msg += t('confirm.autoCopyLabel', names(docsCats)) + '\n' + t('confirm.autoCopyDesc') + '\n';
         }
         msg += '\n' + t('confirm.proceed');
         if (!(await showConfirm(msg))) return;
 
-        isMigrating = true;
-        updateMigrateButton();
         clearLog();
+        log(source.label + ' \u2192 ' + target.label, 'info');
 
-        log(sourceVersion.label + ' \u2192 ' + targetVersion.label, 'info');
+        const sourcePaths = getVersionPaths(source, true);
+        const targetPaths = getVersionPaths(target);
 
-        // ══════════════════════════════════════════════════
-        // PART 1: Program Files — Report & Open Folders
-        // ══════════════════════════════════════════════════
-        if (programFilesCategories.length > 0) {
+        if (programCats.length > 0) await reportProgramItems(programCats, scan, sourcePaths, targetPaths);
+
+        let errorCount = 0;
+        if (docsCats.length > 0) {
+            errorCount = await copyDocsItems(docsCats, scan, target, targetPaths);
+            if (errorCount < 0) return;    // no backup, nothing was copied
+        }
+
+        log('', 'info');
+        log('\u2550'.repeat(44), 'info');
+        if (errorCount > 0) log(t('log.doneWithErrors', errorCount), 'warning');
+        else log(t('log.done'), 'success');
+    }
+
+    function logSectionHeader(text) {
+        log('', 'info');
+        log('\u2550'.repeat(44), 'info');
+        log(text, 'info');
+        log('\u2550'.repeat(44), 'info');
+    }
+
+    // PART 1: Program Files — report, and open the folders that something is missing from
+    async function reportProgramItems(cats, scan, sourcePaths, targetPaths) {
+        logSectionHeader(t('log.reportHeader'));
+
+        const foldersToOpen = [];
+        let missingPlugins = false;
+
+        cats.forEach(function (cat) {
+            const diff = computeMissing(scan[cat.id], targetPaths[cat.dir]);
             log('', 'info');
-            log('\u2550'.repeat(44), 'info');
-            log(t('log.reportHeader'), 'info');
-            log('\u2550'.repeat(44), 'info');
+            log(t(cat.header), 'info');
 
-            if (doPlugins && scanResult.plugins.files.length > 0) {
-                const diff = computeMissing(scanResult.plugins, targetPaths.pluginsDir);
-                log('', 'info');
-                log(t('log.pluginsHeader'), 'info');
-                if (diff.missing.length > 0) {
-                    const folders = new Set();
-                    diff.missing.forEach(function (f) {
-                        folders.add(f.relativePath.split(/[\\/]/)[0]);
-                    });
-                    folders.forEach(function (folder) {
-                        log('  \u2717 ' + t('log.missingInTarget', folder), 'error');
-                    });
-                    log('  ' + t('log.filesNeedCopying', diff.missing.length, folders.size), 'warning');
-                } else {
-                    log('  ' + t('log.allPluginsExist'), 'success');
-                }
-                if (diff.existing.length > 0) {
-                    log('  ' + t('log.filesAlreadyPresent', diff.existing.length), 'success');
-                }
+            if (diff.missing.length > 0) {
+                const top = topLevelItems(diff.missing);
+                top.folders.map(function (n) { return n + '/'; }).concat(top.loose).forEach(function (name) {
+                    log('  \u2717 ' + t('log.missingInTarget', name), 'error');
+                });
+                log('  ' + (top.loose.length === 0
+                    ? t('log.filesNeedCopying', diff.missing.length, top.folders.length)
+                    : t('log.filesNeedCopyingSimple', diff.missing.length)), 'warning');
+                if (cat.id === 'plugins') missingPlugins = true;
+                foldersToOpen.push({ dir: sourcePaths[cat.dir], isTarget: false });
+                if (targetPaths[cat.dir]) foldersToOpen.push({ dir: targetPaths[cat.dir], isTarget: true });
+            } else {
+                log('  ' + t(cat.allExist), 'success');
             }
-
-            if (doScripts && scanResult.scripts.files.length > 0) {
-                const diff = computeMissing(scanResult.scripts, targetPaths.scriptsDir);
-                log('', 'info');
-                log(t('log.scriptsHeader'), 'info');
-                if (diff.missing.length > 0) {
-                    diff.missing.forEach(function (f) {
-                        const topName = f.relativePath.split(/[\\/]/)[0];
-                        log('  \u2717 ' + topName, 'error');
-                    });
-                    log('  ' + t('log.filesNeedCopyingSimple', diff.missing.length), 'warning');
-                } else {
-                    log('  ' + t('log.allScriptsExist'), 'success');
-                }
+            if (diff.existing.length > 0) {
+                log('  ' + t('log.filesAlreadyPresent', diff.existing.length), 'success');
             }
+        });
 
-            if (doPresets && scanResult.presets.files.length > 0) {
-                const diff = computeMissing(scanResult.presets, targetPaths.presetsDir);
-                log('', 'info');
-                log(t('log.presetsHeader'), 'info');
-                if (diff.missing.length > 0) {
-                    const folders = new Set();
-                    diff.missing.forEach(function (f) {
-                        const top = f.relativePath.split(/[\\/]/)[0];
-                        if (top.indexOf('.') === -1) folders.add(top);
-                        else log('  \u2717 ' + top, 'error');
-                    });
-                    folders.forEach(function (folder) {
-                        log('  \u2717 ' + folder + '/', 'error');
-                    });
-                    log('  ' + t('log.filesNeedCopyingSimple', diff.missing.length), 'warning');
-                } else {
-                    log('  ' + t('log.allPresetsExist'), 'success');
-                }
-            }
-
+        if (missingPlugins) {
             log('', 'info');
             log('\u2500'.repeat(44), 'info');
             log(t('log.aexWarning'), 'warning');
             log(t('log.aexAdvice'), 'warning');
             log('\u2500'.repeat(44), 'info');
-
-            // Open source & target folders for each Program Files category
-            log('', 'info');
-            log(t('log.openingFolders'), 'info');
-            let folderDelay = 0;
-            const foldersToOpen = [];
-            if (doPlugins && scanResult.plugins.files.length > 0) {
-                if (sourcePaths.pluginsDir) foldersToOpen.push(sourcePaths.pluginsDir);
-                if (targetPaths.pluginsDir) foldersToOpen.push(targetPaths.pluginsDir);
-            }
-            if (doScripts && scanResult.scripts.files.length > 0) {
-                if (sourcePaths.scriptsDir) foldersToOpen.push(sourcePaths.scriptsDir);
-                if (targetPaths.scriptsDir) foldersToOpen.push(targetPaths.scriptsDir);
-            }
-            if (doPresets && scanResult.presets.files.length > 0) {
-                if (sourcePaths.presetsDir) foldersToOpen.push(sourcePaths.presetsDir);
-                if (targetPaths.presetsDir) foldersToOpen.push(targetPaths.presetsDir);
-            }
-            for (let i = 0; i < foldersToOpen.length; i++) {
-                const folder = foldersToOpen[i];
-                // Create target dir if needed
-                if (!fs.existsSync(folder)) {
-                    try { fs.mkdirSync(folder, { recursive: true }); } catch (e) { /* */ }
-                }
-                setTimeout(function () { openFolder(folder); }, folderDelay);
-                folderDelay += 400;
-                log(t('log.openedFolders', shortenPath(folder)), 'success');
-            }
-
-            // Show manual copy guidance alert (only if folders were opened)
-            if (foldersToOpen.length > 0) {
-                await new Promise(function (r) { setTimeout(r, folderDelay + 200); });
-                await showAlert(t('alert.manualCopyTitle') + '\n\n' + t('alert.manualCopyBody'));
-            }
         }
 
-        // ══════════════════════════════════════════════════
-        // PART 2: Documents — Auto-copy with backup
-        // ══════════════════════════════════════════════════
-        if (docsCopyCategories.length > 0) {
-            log('', 'info');
-            log('\u2550'.repeat(44), 'info');
-            log(t('log.autoCopyHeader'), 'info');
-            log('\u2550'.repeat(44), 'info');
+        if (foldersToOpen.length === 0) return;
 
-            let totalCopied = 0, totalSkipped = 0, totalErrors = 0;
-
-            // Backup
-            if (doUserPresets && scanResult.userPresets.files.length > 0) {
-                const backup = createBackup(targetPaths.userPresetsDir);
-                if (!backup.success) {
-                    log(t('log.backupFailed', backup.error), 'error');
-                    isMigrating = false; updateMigrateButton(); return;
-                }
-                if (backup.backupPath) log(t('log.backupSuccess', t('cat.userPresets'), shortenPath(backup.backupPath)), 'success');
+        log('', 'info');
+        log(t('log.openingFolders'), 'info');
+        for (let i = 0; i < foldersToOpen.length; i++) {
+            const folder = foldersToOpen[i];
+            if (folder.isTarget && !fs.existsSync(folder.dir)) {
+                try { fs.mkdirSync(folder.dir, { recursive: true }); } catch (e) { /* needs admin */ }
             }
-            if (doTemplates && scanResult.templates.files.length > 0) {
-                const backup = createBackup(targetPaths.templatesDir);
-                if (!backup.success) {
-                    log(t('log.backupFailed', backup.error), 'error');
-                    isMigrating = false; updateMigrateButton(); return;
-                }
-                if (backup.backupPath) log(t('log.backupSuccess', t('cat.templates'), shortenPath(backup.backupPath)), 'success');
+            if (openFolder(folder.dir)) log(t('log.openedFolders', shortenPath(folder.dir)), 'success');
+            else log(t('log.openFailed', shortenPath(folder.dir)), 'error');
+            await wait(400);
+        }
+
+        await wait(200);
+        await showAlert(t('alert.manualCopyTitle') + '\n\n' + t('alert.manualCopyBody'));
+    }
+
+    // PART 2: Documents — copy what is missing, after a backup.
+    // Returns the number of files that failed, or -1 if a backup failed.
+    async function copyDocsItems(cats, scan, target, targetPaths) {
+        logSectionHeader(t('log.autoCopyHeader'));
+        await wait(50);
+
+        const jobs = cats.map(function (cat) {
+            return { cat: cat, dir: targetPaths[cat.dir], diff: computeMissing(scan[cat.id], targetPaths[cat.dir]) };
+        });
+
+        // Backup, only where something is going to change
+        for (let i = 0; i < jobs.length; i++) {
+            const job = jobs[i];
+            if (job.diff.missing.length === 0 || !isDir(job.dir)) continue;
+            const backup = createBackup(job.dir);
+            if (!backup.success) {
+                log(t('log.backupFailed', backup.error), 'error');
+                return -1;
             }
+            log(t('log.backupSuccess', t('cat.' + job.cat.id), shortenPath(backup.backupPath)), 'success');
+        }
 
-            await new Promise(function (r) { setTimeout(r, 50); });
+        await wait(50);
 
-            // Copy
-            if (doUserPresets && scanResult.userPresets.files.length > 0) {
-                const r = copyFiles(scanResult.userPresets.files, targetPaths.userPresetsDir);
-                totalCopied += r.copied; totalSkipped += r.skipped.length; totalErrors += r.errors.length;
-                log(t('log.copyResult', t('cat.userPresets'), r.copied, scanResult.userPresets.files.length),
-                    r.errors.length > 0 ? 'warning' : 'success');
-                r.skipped.forEach(function (f) { log(t('log.skipped', path.basename(f)), 'warning'); });
-                r.errors.forEach(function (e) { log('  \u2717 ' + e, 'error'); });
-            }
+        // Copy
+        const isNewFolder = !isDir(target.docsDir);
+        let totalCopied = 0, totalSkipped = 0, totalErrors = 0;
+        jobs.forEach(function (job) {
+            const r = copyFiles(job.diff.missing, job.dir);
+            const skipped = job.diff.existing.map(function (f) { return f.relativePath; }).concat(r.skipped);
+            totalCopied += r.copied; totalSkipped += skipped.length; totalErrors += r.errors.length;
 
-            if (doTemplates && scanResult.templates.files.length > 0) {
-                const r = copyFiles(scanResult.templates.files, targetPaths.templatesDir);
-                totalCopied += r.copied; totalSkipped += r.skipped.length; totalErrors += r.errors.length;
-                log(t('log.copyResult', t('cat.templates'), r.copied, scanResult.templates.files.length),
-                    r.errors.length > 0 ? 'warning' : 'success');
-                r.skipped.forEach(function (f) { log(t('log.skipped', path.basename(f)), 'warning'); });
-                r.errors.forEach(function (e) { log('  \u2717 ' + e, 'error'); });
-            }
-
-            log('', 'info');
-            log(t('log.autoCopyDone', totalCopied, totalSkipped, totalErrors),
-                totalErrors > 0 ? 'warning' : 'success');
+            const text = t('log.copyResult', t('cat.' + job.cat.id), r.copied, scan[job.cat.id].files.length);
+            if (r.errors.length > 0) log(text.replace('\u2713', '\u26A0'), 'warning');
+            else log(text, 'success');
+            skipped.forEach(function (f) { log(t('log.skipped', path.basename(f)), 'warning'); });
+            r.errors.forEach(function (e) { log('  \u2717 ' + e, 'error'); });
+        });
+        if (isNewFolder && isDir(target.docsDir)) {
+            log(t('log.folderCreated', shortenPath(target.docsDir)), 'info');
         }
 
         log('', 'info');
-        log('\u2550'.repeat(44), 'info');
-        log(t('log.done'), 'success');
-
-        isMigrating = false;
-        updateMigrateButton();
+        log(t('log.autoCopyDone', totalCopied, totalSkipped, totalErrors),
+            totalErrors > 0 ? 'warning' : 'success');
+        return totalErrors;
     }
 
-    function getChk(id) {
-        const el = document.getElementById('chk-' + id);
-        return el && el.checked && scanResult[id].files.length > 0;
+    function wait(ms) {
+        return new Promise(function (r) { setTimeout(r, ms); });
     }
 
     // ── Open Folders ───────────────────────────────────────
 
     function openBothFolders(category) {
         if (!sourceVersion || !targetVersion) return;
-        const sp = getVersionPaths(sourceVersion);
+        const sp = getVersionPaths(sourceVersion, true);
         const tp = getVersionPaths(targetVersion);
 
         const dirMap = {
@@ -750,12 +677,17 @@
         const sourceSelect = document.getElementById('source-select');
         const targetSelect = document.getElementById('target-select');
 
+        // A refresh starts over: nothing from the previous list stays selected
+        sourceVersion = null;
+        targetVersion = null;
+
         sourceSelect.innerHTML = '<option value="">' + t('dd.selectSource') + '</option>';
         targetSelect.innerHTML = '<option value="">' + t('dd.selectTarget') + '</option>';
 
         if (detectedVersions.length === 0) {
             sourceSelect.innerHTML = '<option value="">' + t('dd.noVersions') + '</option>';
             targetSelect.innerHTML = '<option value="">' + t('dd.noVersions') + '</option>';
+            updateScanResults();
             return;
         }
 
@@ -767,9 +699,9 @@
         if (detectedVersions.length >= 2) {
             sourceSelect.value = detectedVersions.length - 2;
             targetSelect.value = detectedVersions.length - 1;
-            onSourceChange();
-            onTargetChange();
         }
+        onSourceChange();
+        onTargetChange();
     }
 
     function makeOpt(value, text) {
@@ -800,7 +732,7 @@
             btn.disabled = true;
         } else {
             warning.style.display = 'none';
-            btn.disabled = !(sourceVersion && targetVersion && scanResult && scanResult.totalFiles > 0);
+            btn.disabled = isMigrating || !(sourceVersion && targetVersion && scanResult && scanResult.totalFiles > 0);
         }
 
         document.querySelectorAll('.btn-open-folders').forEach(function (btn) {
@@ -857,6 +789,9 @@
 
     function updateMigrateButton() {
         const btn = document.getElementById('btn-migrate');
+        ['source-select', 'target-select', 'btn-refresh'].forEach(function (id) {
+            document.getElementById(id).disabled = isMigrating;
+        });
         if (isMigrating) {
             btn.disabled = true;
             btn.textContent = t('btn.working');
@@ -894,12 +829,12 @@
         // Debug: show detected paths and versions in log
         const pfDirs = getProgramFilesDirs();
         log(t('log.scanPaths', pfDirs.length > 0 ? pfDirs.join(', ') : t('log.scanPathsNone')), 'info');
-        log(t('log.documents', getDocumentsDir()), 'info');
+        log(t('log.documents', getDocumentsDirs().join(', ') || t('log.scanPathsNone')), 'info');
         log(t('log.detectedVersions', detectedVersions.length), 'info');
         detectedVersions.forEach(function (v) {
             const parts = [];
             if (v.supportFilesDir) parts.push('PF');
-            if (v.docsDir) parts.push('Docs');
+            if (v.hasDocs) parts.push('Docs');
             log('  ' + v.label + ' [' + parts.join('+') + ']', 'info');
         });
 
