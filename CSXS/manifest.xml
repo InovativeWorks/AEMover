@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <ExtensionManifest Version="11.0"
                    ExtensionBundleId="AEMover"
-                   ExtensionBundleVersion="1.0.0"
+                   ExtensionBundleVersion="1.1.0"
                    ExtensionBundleName="AE Mover">
 
   <ExtensionList>
-    <Extension Id="AEMover.panel" Version="1.0.0"/>
+    <Extension Id="AEMover.panel" Version="1.1.0"/>
   </ExtensionList>
 
   <ExecutionEnvironment>
